@@ -248,5 +248,152 @@ class CommandRetryTests(unittest.TestCase):
         self.assertEqual(seen, [self.mp.COMMAND_CONNECT_ATTEMPTS])
 
 
+POWER_ON_RSP = bytes.fromhex("0223000001010d")
+POWER_OFF_RSP = bytes.fromhex("0223000001000d")
+# The exact unsolicited frame from the bug report: Room-EQ status notification.
+ROOM_EQ_EVENT = bytes.fromhex("02230d0001000d")
+VOLUME_EVENT = bytes.fromhex("0223060001280d")
+MUTE_OFF_RSP = bytes.fromhex("0223070001000d")
+SOURCE_HDMI2_RSP = bytes.fromhex("0223050001020d")
+
+
+class _FakeReader:
+    def __init__(self, chunks: list[bytes]):
+        self.chunks = list(chunks)
+        self.reads = 0
+
+    async def read(self, n=256):
+        self.reads += 1
+        if not self.chunks:
+            await asyncio.sleep(3600)  # longer than RESPONSE_TIMEOUT; wait_for cancels it
+        return self.chunks.pop(0)
+
+
+class _FakeWriter:
+    def __init__(self):
+        self.written = b""
+
+    def write(self, data):
+        self.written += data
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        return None
+
+    async def wait_closed(self):
+        return None
+
+
+class ProtocolTests(unittest.TestCase):
+    """Spec v1.5: the AVR answers each command within 3 s but may push state-change
+    notifications at any time; a notification ahead of the response must not fail the poll."""
+
+    def setUp(self):
+        self.mp = _load_media_player()
+        self._real_open = asyncio.open_connection
+
+    def _patch_open(self, pairs):
+        it = iter(pairs)
+
+        async def fake_open(host, port):
+            return next(it)
+
+        asyncio.open_connection = fake_open
+
+    def tearDown(self):
+        asyncio.open_connection = self._real_open
+
+    def _client(self):
+        return self.mp.JBLMAClient("192.168.1.134", 50000)
+
+    def test_notification_before_response_is_tolerated(self):
+        c = self._client()
+        reader = _FakeReader([ROOM_EQ_EVENT, POWER_ON_RSP])
+        self._patch_open([(reader, _FakeWriter())])
+        events: dict = {}
+        rsp = asyncio.run(c._exchange(self.mp.CMD_POWER, b"\xf0", events=events))
+        self.assertEqual(rsp, [(0x00, 0x00, b"\x01")])
+        self.assertEqual(events, {0x0D: b"\x00"})
+        self.assertEqual(reader.reads, 2)
+
+    def test_two_frames_in_one_read(self):
+        c = self._client()
+        reader = _FakeReader([VOLUME_EVENT + POWER_ON_RSP])
+        self._patch_open([(reader, _FakeWriter())])
+        events: dict = {}
+        rsp = asyncio.run(c._exchange(self.mp.CMD_POWER, b"\xf0", events=events))
+        self.assertEqual(rsp, [(0x00, 0x00, b"\x01")])
+        self.assertEqual(events, {0x06: b"\x28"})
+        self.assertEqual(reader.reads, 1)
+
+    def test_truncated_first_segment_completed_by_next_read(self):
+        c = self._client()
+        reader = _FakeReader([ROOM_EQ_EVENT[:4], ROOM_EQ_EVENT[4:] + POWER_ON_RSP])
+        self._patch_open([(reader, _FakeWriter())])
+        events: dict = {}
+        rsp = asyncio.run(c._exchange(self.mp.CMD_POWER, b"\xf0", events=events))
+        self.assertEqual(rsp, [(0x00, 0x00, b"\x01")])
+        self.assertEqual(events, {0x0D: b"\x00"})
+
+    def test_only_unsolicited_frame_times_out(self):
+        c = self._client()
+        reader = _FakeReader([ROOM_EQ_EVENT])
+        self._patch_open([(reader, _FakeWriter())])
+        events: dict = {}
+        with self.assertRaises(self.mp.JBLMAProtocolError) as cm:
+            asyncio.run(c._exchange(self.mp.CMD_POWER, b"\xf0", events=events))
+        self.assertIn("no response for cmd=0x00", str(cm.exception))
+        self.assertEqual(events, {0x0D: b"\x00"})
+
+    def test_notification_with_matching_cmd_id_counts_as_response(self):
+        # A power state-change notification carries the same CmdID as a power response.
+        c = self._client()
+        reader = _FakeReader([POWER_OFF_RSP])
+        self._patch_open([(reader, _FakeWriter())])
+        rsp = asyncio.run(c._exchange(self.mp.CMD_POWER, b"\xf0"))
+        self.assertEqual(rsp, [(0x00, 0x00, b"\x00")])
+
+    def test_get_status_full_poll_with_notifications(self):
+        c = self._client()
+        c._validated = True  # skip init/version exchanges
+        self._patch_open(
+            [
+                (_FakeReader([ROOM_EQ_EVENT, POWER_ON_RSP]), _FakeWriter()),
+                (_FakeReader([MUTE_OFF_RSP]), _FakeWriter()),
+                (_FakeReader([VOLUME_EVENT]), _FakeWriter()),
+                (_FakeReader([SOURCE_HDMI2_RSP]), _FakeWriter()),
+            ]
+        )
+        status = asyncio.run(c.async_get_status())
+        self.assertTrue(status.is_on)
+        self.assertFalse(status.muted)
+        self.assertAlmostEqual(status.volume_level, 40 / 99)
+        self.assertEqual(status.source, "HDMI2")
+
+    def test_get_status_uses_buffered_event_when_query_unanswered(self):
+        c = self._client()
+        c._validated = True
+        self._patch_open(
+            [
+                (_FakeReader([ROOM_EQ_EVENT + VOLUME_EVENT + POWER_ON_RSP]), _FakeWriter()),
+                (_FakeReader([MUTE_OFF_RSP]), _FakeWriter()),
+                (_FakeReader([]), _FakeWriter()),  # volume query gets no answer
+                (_FakeReader([SOURCE_HDMI2_RSP]), _FakeWriter()),
+            ]
+        )
+        status = asyncio.run(c.async_get_status())
+        self.assertTrue(status.is_on)
+        self.assertAlmostEqual(status.volume_level, 40 / 99)
+        self.assertIn("0223060001280d", status.raw.hex())
+
+    def test_split_frames_still_raises_on_truncated_frame(self):
+        c = self._client()
+        with self.assertRaises(self.mp.JBLMAProtocolError):
+            c._split_frames(POWER_ON_RSP[:5])
+        self.assertEqual(c._split_frames(POWER_ON_RSP), [POWER_ON_RSP])
+
+
 if __name__ == "__main__":
     unittest.main()

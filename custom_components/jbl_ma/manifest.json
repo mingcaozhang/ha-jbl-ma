@@ -1,7 +1,7 @@
 {
   "domain": "jbl_ma",
   "name": "JBL MA AVR",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "documentation": "https://github.com/ANG-Ventures/ha-jbl-ma",
   "issue_tracker": "https://github.com/ANG-Ventures/ha-jbl-ma/issues",
   "requirements": [],

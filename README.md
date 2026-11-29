@@ -129,6 +129,16 @@ This integration implements the **JBL IP Control Protocol v1.5** — a binary TC
 - `RspCode` `0x00` = success
 - Query byte: `0xF0` (read current value)
 
+### State Change Notifications
+
+Per the spec, the AVR answers each command within 3 s but **may also send
+messages at other times**: state changes made via front panel, IR remote or CEC
+are pushed to connected controllers as a frame for the changed parameter
+(same format as a response, e.g. Room EQ `0x0D`). This integration tolerates
+such unsolicited frames arriving ahead of the expected response (they no longer
+fail the poll with a "command id mismatch") and uses a buffered notification as
+a fallback when a query is not answered.
+
 ### Commands Used
 
 | Function | CmdID | Query | Write |

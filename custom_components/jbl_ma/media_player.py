@@ -53,6 +53,8 @@ CMD_VOLUME = 0x06
 CMD_MUTE = 0x07
 CMD_IR_SIMULATE = 0x04
 REQ = 0xF0
+# Spec v1.5: the AVR answers each command within three seconds.
+RESPONSE_TIMEOUT = 3.0
 MODEL_MA7100HP = 0x03
 IR_POWER_ON = bytes([0x01, 0x0E, 0xD9])
 IR_POWER_OFF = bytes([0x01, 0x0E, 0xF9])
@@ -120,23 +122,34 @@ class JBLMAClient:
                     raise
                 await asyncio.sleep(2**attempt)  # 1, 2, 4 s: rides out a ~25 s link bounce
 
-    def _split_frames(self, raw: bytes) -> list[bytes]:
+    def _parse_frames(self, raw: bytes) -> tuple[list[bytes], bytes]:
+        """Split raw bytes into complete 02 23 ... 0D frames.
+
+        Returns (frames, tail): the tail is a possibly-incomplete trailing frame
+        that must be kept for the next read.
+        """
         frames: list[bytes] = []
         idx = 0
         while idx < len(raw):
             if raw[idx] != RESPONSE_PREFIX[0] or idx + 1 >= len(raw) or raw[idx + 1] != RESPONSE_PREFIX[1]:
                 raise JBLMAProtocolError(f"invalid response prefix: {raw.hex()}")
-            if idx + 6 > len(raw):
-                raise JBLMAProtocolError(f"short response frame: {raw.hex()}")
+            if len(raw) - idx < 6:
+                return frames, raw[idx:]
             data_len = raw[idx + 4]
             frame_len = 6 + data_len
+            if len(raw) - idx < frame_len:
+                return frames, raw[idx:]
             frame = raw[idx : idx + frame_len]
-            if len(frame) != frame_len:
-                raise JBLMAProtocolError(f"truncated response frame: {raw.hex()}")
             if frame[-1] != END:
                 raise JBLMAProtocolError(f"invalid response terminator: {frame.hex()}")
             frames.append(frame)
             idx += frame_len
+        return frames, b""
+
+    def _split_frames(self, raw: bytes) -> list[bytes]:
+        frames, tail = self._parse_frames(raw)
+        if tail:
+            raise JBLMAProtocolError(f"truncated response frame: {raw.hex()}")
         return frames
 
     def _parse_frame(self, frame: bytes) -> tuple[int, int, bytes]:
@@ -148,25 +161,46 @@ class JBLMAClient:
             raise JBLMAProtocolError(f"device returned error rsp=0x{rsp_code:02x} for cmd=0x{cmd_id:02x}")
         return cmd_id, rsp_code, data
 
-    async def _exchange(self, cmd_id: int, data: bytes = b"", attempts: int = 1) -> list[tuple[int, int, bytes]]:
+    async def _exchange(self, cmd_id: int, data: bytes = b"", attempts: int = 1, events: dict[int, bytes] | None = None) -> list[tuple[int, int, bytes]]:
         payload = self._build_packet(cmd_id, data)
         reader, writer = await self._open(attempts)
+        buf = b""
+        matched: list[bytes] = []
+        unsolicited = 0
         try:
             writer.write(payload)
             await writer.drain()
-            raw = await asyncio.wait_for(reader.read(256), timeout=3)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + RESPONSE_TIMEOUT
+            while not matched:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(reader.read(256), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                frames, buf = self._parse_frames(buf)
+                for frame in frames:
+                    if not matched and frame[2] == cmd_id:
+                        matched.append(frame)
+                    else:
+                        # The AVR may push state-change notifications at any time
+                        # (spec v1.5 "State changes"); buffer them instead of failing the poll.
+                        unsolicited += 1
+                        if events is not None:
+                            events[frame[2]] = frame[5 : 5 + frame[4]]
+                        _LOGGER.debug("JBL MA unsolicited frame cmd=0x%02x raw=%s", frame[2], frame.hex())
         finally:
             writer.close()
             await writer.wait_closed()
-        if not raw:
-            raise JBLMAProtocolError(f"empty response for cmd=0x{cmd_id:02x}")
-        frames = self._split_frames(raw)
-        parsed = [self._parse_frame(frame) for frame in frames]
-        if parsed[0][0] != cmd_id:
-            raise JBLMAProtocolError(
-                f"command id mismatch, sent 0x{cmd_id:02x}, got 0x{parsed[0][0]:02x} raw={raw.hex()}"
-            )
-        return parsed
+        if not matched:
+            detail = f" ({unsolicited} unsolicited frame(s) seen)" if unsolicited else ""
+            raise JBLMAProtocolError(f"no response for cmd=0x{cmd_id:02x} within {RESPONSE_TIMEOUT:g} s{detail}")
+        return [self._parse_frame(frame) for frame in matched]
 
     async def async_validate_protocol(self) -> None:
         async with self._lock:
@@ -187,8 +221,19 @@ class JBLMAClient:
 
     async def async_get_status(self) -> JBLMAStatus:
         await self.async_validate_protocol()
-        power = await self._exchange(CMD_POWER, bytes([REQ]))
-        power_data = power[0][2]
+        # Unsolicited state-change notifications seen on any of this poll's
+        # connections, per CmdID; used as a fallback when a query goes unanswered.
+        events: dict[int, bytes] = {}
+
+        try:
+            power = await self._exchange(CMD_POWER, bytes([REQ]), events=events)
+            power_data = power[0][2]
+        except JBLMAProtocolError as err:
+            power_data = events.get(CMD_POWER)
+            if power_data is None:
+                raise
+            _LOGGER.debug("power query answered only by state notification: %s", err)
+
         is_on = None
         if power_data:
             if power_data[0] == 0x00:
@@ -200,36 +245,31 @@ class JBLMAClient:
         volume_level = None
         source = None
         raw_parts = []
-        for rsp in [power]:
-            d = rsp[0][2]
-            raw_parts.append(bytes([0x02, 0x23, rsp[0][0], rsp[0][1], len(d), *d, 0x0D]))
+        if power_data is not None:
+            raw_parts.append(bytes([0x02, 0x23, CMD_POWER, 0x00, len(power_data), *power_data, 0x0D]))
 
-        try:
-            mute_rsp = await self._exchange(CMD_MUTE, bytes([REQ]))
-            mute_data = mute_rsp[0][2]
-            raw_parts.append(bytes([0x02, 0x23, mute_rsp[0][0], mute_rsp[0][1], len(mute_data), *mute_data, 0x0D]))
-            if mute_data:
-                muted = mute_data[0] == 0x01
-        except Exception as err:
-            _LOGGER.debug("mute status read failed: %s", err)
+        async def _read(cmd_id: int) -> bytes | None:
+            try:
+                rsp = await self._exchange(cmd_id, bytes([REQ]), events=events)
+                d = rsp[0][2]
+            except Exception as err:
+                d = events.get(cmd_id)
+                if d is None:
+                    _LOGGER.debug("status read failed for cmd=0x%02x: %s", cmd_id, err)
+                    return None
+                _LOGGER.debug("cmd=0x%02x answered only by state notification: %s", cmd_id, err)
+            raw_parts.append(bytes([0x02, 0x23, cmd_id, 0x00, len(d), *d, 0x0D]))
+            return d
 
-        try:
-            vol_rsp = await self._exchange(CMD_VOLUME, bytes([REQ]))
-            vol_data = vol_rsp[0][2]
-            raw_parts.append(bytes([0x02, 0x23, vol_rsp[0][0], vol_rsp[0][1], len(vol_data), *vol_data, 0x0D]))
-            if vol_data:
-                volume_level = max(0.0, min(1.0, vol_data[0] / 99.0))
-        except Exception as err:
-            _LOGGER.debug("volume status read failed: %s", err)
-
-        try:
-            src_rsp = await self._exchange(CMD_SOURCE, bytes([REQ]))
-            src_data = src_rsp[0][2]
-            raw_parts.append(bytes([0x02, 0x23, src_rsp[0][0], src_rsp[0][1], len(src_data), *src_data, 0x0D]))
-            if src_data:
-                source = REVERSE_SOURCE_MAP.get(src_data[0], f"unknown_0x{src_data[0]:02x}")
-        except Exception as err:
-            _LOGGER.debug("source status read failed: %s", err)
+        mute_data = await _read(CMD_MUTE)
+        if mute_data:
+            muted = mute_data[0] == 0x01
+        vol_data = await _read(CMD_VOLUME)
+        if vol_data:
+            volume_level = max(0.0, min(1.0, vol_data[0] / 99.0))
+        src_data = await _read(CMD_SOURCE)
+        if src_data:
+            source = REVERSE_SOURCE_MAP.get(src_data[0], f"unknown_0x{src_data[0]:02x}")
 
         return JBLMAStatus(
             raw=b"".join(raw_parts),
